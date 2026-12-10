@@ -285,6 +285,22 @@ class MediaStationClient:
             "/pipeline/media/%s/subtitle-status" % quote_path(media_id),
         )
 
+    def ensure_cloud_subtitles(self, media_id):
+        path = "/media/%s/subtitles" % quote_path(media_id)
+        listed = self._request("GET", path)
+        tracks = listed.get("tracks") if isinstance(listed, dict) else None
+        if not isinstance(tracks, list) or any(not isinstance(track, dict) for track in tracks):
+            raise RuntimeError("MediaStationGo returned an invalid subtitle list")
+        if any(track.get("source") == "cloud-media" for track in tracks):
+            return
+
+        result = self._request("POST", path + "/cloud-refresh", data={})
+        if not isinstance(result, dict) or result.get("media_id") != media_id or result.get("status") != "success":
+            raise RuntimeError("MediaStationGo did not confirm cloud subtitle cache success")
+        cached = result.get("cached")
+        if type(cached) is not int or cached <= 0:
+            raise RuntimeError("云盘中未发现可缓存的字幕")
+
     def pipeline_translate_subtitle(
         self, provider, model, text, context, glossary, retry_instruction=""
     ):

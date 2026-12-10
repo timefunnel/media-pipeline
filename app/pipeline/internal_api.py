@@ -51,6 +51,7 @@ FINAL_SUBTITLE_ASR_STATUSES = {"completed", "failed", "canceled"}
 VALID_SUBTITLE_ASR_STATUSES = {"queued", "running", *FINAL_SUBTITLE_ASR_STATUSES}
 VALID_SEARCH_SOURCES = {"default", "pansou", "bt4g"}
 VALID_CATEGORIES = {"movie", "tv", "anime", "adult", "other"}
+CLOUD_SUBTITLE_RETRY_STAGE = "cloud_subtitles"
 SYNC_STAGES = {
     "staging",
     "received_unclaimed",
@@ -61,10 +62,11 @@ SYNC_STAGES = {
     "verifying_scan",
     "scraping",
     "subtitles",
+    CLOUD_SUBTITLE_RETRY_STAGE,
     "removing_old_version",
     "cleanup",
 }
-RETRY_RESUME_STAGES = {"syncing", "scanning", "scraping", "subtitles", "post_enhancement", "removing_old_version", "cleanup"}
+RETRY_RESUME_STAGES = {"syncing", "scanning", "scraping", "subtitles", CLOUD_SUBTITLE_RETRY_STAGE, "post_enhancement", "removing_old_version", "cleanup"}
 RETRY_STAGE_BY_FAILED_TASK_STATUS = (
     ("transfer_verify_status", "syncing"),
     ("import_target_finalize_status", "syncing"),
@@ -783,6 +785,8 @@ class InternalApiStore:
                         ).strip(),
                     }
                 }
+            elif resume_stage == CLOUD_SUBTITLE_RETRY_STAGE:
+                result["retry_from_stage"] = resume_stage
             elif preserve_sync:
                 result = dict(result or {})
                 task = dict(result.get("task") or {})
@@ -1779,10 +1783,12 @@ class ImportTaskManager:
 
     def _execute_task(self, task):
         request = task["request"]
-        if request.get("subscription_follow"):
-            return self._execute_subscription_follow_task(task)
         result = dict(task.get("result") or {})
         resume_stage = retry_resume_stage(result)
+        if resume_stage == CLOUD_SUBTITLE_RETRY_STAGE:
+            return self._retry_cloud_subtitles(task, result)
+        if request.get("subscription_follow"):
+            return self._execute_subscription_follow_task(task)
         category = request["category"]
         title = str(request.get("upgrade_target_title") or request["title"]).strip()
         info_hash = str(task.get("info_hash") or "").strip()
@@ -2018,6 +2024,35 @@ class ImportTaskManager:
         finally:
             if hold_target_lock:
                 target_lock.release()
+
+    def _retry_cloud_subtitles(self, task, result):
+        self._raise_if_stopping()
+        imported = dict(result["task"])
+        media_id = task.get("msg_media_id")
+        self.store.save_running(task["id"], CLOUD_SUBTITLE_RETRY_STAGE, result=result)
+
+        label = "msg_cloud_subtitle failed"
+        warnings = [warning for warning in result.get("warnings") or [] if str(warning).split(": ", 1)[0] != label]
+        try:
+            if not media_id or media_id != imported.get("msg_media_id"):
+                raise RuntimeError("MediaStationGo media ID is missing or inconsistent for cloud subtitle retry")
+            self.service.ensure_msg_cloud_subtitles(media_id)
+        except (RuntimeError, ValueError, OSError) as exc:
+            imported.update(msg_cloud_subtitle_status="failed", msg_cloud_subtitle_error=str(exc))
+            warnings.append("%s: %s" % (label, exc))
+        else:
+            imported.update(msg_cloud_subtitle_status="success", msg_cloud_subtitle_error=None)
+
+        result["task"] = imported
+        result.pop("retry_from_stage", None)
+        result.pop("warning_stage", None)
+        if warnings:
+            result["warnings"] = warnings
+            result["warning_stage"] = warning_retry_stage(result)
+        else:
+            result.pop("warnings", None)
+        status = "completed_with_warning" if warnings else "completed"
+        self.store.finish_import(task["id"], status, status, result=result, error="; ".join(warnings))
 
     def _retry_upgrade_cleanup(self, task, result, info_hash, target):
         request = task["request"]
@@ -4433,6 +4468,14 @@ def warning_retry_stage(result):
         for status_key, retry_stage in RETRY_STAGE_BY_FAILED_TASK_STATUS:
             if task.get(status_key) == "failed":
                 return retry_stage
+        if (
+            task.get("msg_cloud_subtitle_status") == "failed"
+            and task.get("msg_sync_status") == "success"
+            and task.get("msg_media_id")
+            and not post_enhancement_needs_run(task)
+            and (not result.get("subscription_follow") or subscription_core_ingest_verified(result["subscription_follow"]))
+        ):
+            return CLOUD_SUBTITLE_RETRY_STAGE
     return ""
 
 

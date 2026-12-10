@@ -42,6 +42,7 @@ from pipeline.internal_api import (
     subscription_source_block_key,
     upgrade_target_scrape_queries,
 )
+from pipeline.mediastation import MediaStationApiError, MediaStationClient
 
 
 TARGET = {
@@ -2195,6 +2196,73 @@ class ImportPersistenceTest(InternalApiTestCase):
         self.assertEqual(len(service.submit_uris), 1)
         self.assertEqual(len(service.sync_input_tasks), 1)
         self.assertEqual(len(service.upgrade_remove_calls), 2)
+
+    def test_cloud_subtitle_retry_uses_existing_media_and_updates_historical_warning(self):
+        service, store, manager, application = self.build_components()
+        session_id, candidate_id, _ = self.search_candidate(application)
+        task, _ = manager.create_import("owner-a", "historical-subtitle-warning", self.import_payload(session_id, candidate_id))
+        old_error = "openlist: read strm returned http 401"
+        old_warning = "msg_cloud_subtitle failed: " + old_error
+        media_id = "existing-media"
+        result = {
+            "msg_media_id": media_id,
+            "warning_stage": "",
+            "warnings": [old_warning],
+            "task": {
+                "status_name": "success",
+                "msg_ingest_job_id": "original-ingest",
+                "msg_media_id": media_id,
+                "msg_sync_status": "success",
+                "msg_cloud_subtitle_status": "failed",
+                "msg_cloud_subtitle_error": old_error,
+                "post_enhancement_status": "success",
+            },
+        }
+        store.finish_import(
+            task["id"], "completed_with_warning", "completed_with_warning", result=result,
+            error=old_warning, info_hash="existing-hash", msg_media_id=media_id,
+        )
+        transport = mock.Mock()
+        transport.request.side_effect = [
+            {"tracks": []}, MediaStationApiError(502, "current subtitle download error"),
+            {"tracks": []}, {"status": "success", "media_id": media_id, "cached": 1},
+            {"tracks": [{"source": "cloud-media"}]},
+        ]
+        client = MediaStationClient("http://msg.invalid/api", "test", "test", transport=transport)
+        client.access_token = "test-token"
+
+        with mock.patch.object(service, "ensure_msg_cloud_subtitles", client.ensure_cloud_subtitles, create=True):
+            retried = manager.retry_import("owner-a", task["id"])
+            self.assertEqual(retried["stage"], "cloud_subtitles")
+            self.assertEqual(retried["result"]["task"]["msg_sync_status"], "success")
+            manager.start()
+            try:
+                failed = self.wait_final(manager, "owner-a", task["id"])
+                self.assertEqual(failed["status"], "completed_with_warning")
+                self.assertIn("current subtitle download error", failed["error"])
+                self.assertNotIn(old_error, failed["error"])
+                manager.retry_import("owner-a", task["id"])
+                recovered = self.wait_final(manager, "owner-a", task["id"])
+            finally:
+                manager.stop()
+
+        self.assertEqual(recovered["status"], "completed")
+        self.assertFalse(recovered["error"])
+        self.assertEqual(recovered["info_hash"], "existing-hash")
+        self.assertEqual(recovered["msg_media_id"], media_id)
+        self.assertEqual(recovered["result"]["task"]["msg_ingest_job_id"], "original-ingest")
+        self.assertEqual(recovered["result"]["task"]["msg_cloud_subtitle_status"], "success")
+        self.assertNotIn("warnings", recovered["result"])
+        self.assertEqual(service.submit_uris, [])
+        self.assertEqual(service.sync_input_tasks, [])
+
+        client.ensure_cloud_subtitles(media_id)
+        base = "http://msg.invalid/api/media/existing-media/subtitles"
+        self.assertEqual([call.args[:2] for call in transport.request.call_args_list], [
+            ("GET", base), ("POST", base + "/cloud-refresh"),
+            ("GET", base), ("POST", base + "/cloud-refresh"), ("GET", base),
+        ])
+
     def test_upgrade_rejects_duplicate_that_belongs_to_another_media(self):
         duplicate = {
             "level": "weak",

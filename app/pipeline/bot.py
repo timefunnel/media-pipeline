@@ -3276,6 +3276,9 @@ class PipelineBotService:
     def match_task_subtitles(self, category, title, task, force=False):
         return self._build_subtitle_matcher().match_task(category, title, task, force=force)
 
+    def ensure_msg_cloud_subtitles(self, media_id):
+        self._build_msg_client().ensure_cloud_subtitles(media_id)
+
     def subtitle_rematch_candidates_adult(self, media_id, limit=DEFAULT_SUBTITLE_REMATCH_LIMIT):
         if not self.config.msg_enabled:
             raise RuntimeError("MediaStationGo is disabled")
