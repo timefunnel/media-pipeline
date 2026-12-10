@@ -253,6 +253,11 @@ class MediaStationClient:
     def pipeline_get_ingest(self, job_id):
         return self._pipeline_request("GET", "/pipeline/ingest/%s" % quote_path(job_id))
 
+    def pipeline_retry_ingest_subtitles(self, job_id, retry_key):
+        return self._pipeline_request(
+            "POST", "/pipeline/ingest/%s/subtitles/retry" % quote_path(job_id), data={"retry_key": retry_key}
+        )
+
     def get_media(self, media_id):
         return self._request("GET", "/media/%s" % quote_path(media_id))
 

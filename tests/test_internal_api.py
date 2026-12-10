@@ -2263,6 +2263,105 @@ class ImportPersistenceTest(InternalApiTestCase):
             ("GET", base), ("POST", base + "/cloud-refresh"), ("GET", base),
         ])
 
+    def test_cloud_subtitle_retry_polls_original_ingest_and_preserves_other_warnings(self):
+        service, store, manager, application = self.build_components(FakePipelineService(defer_enhancements=True))
+        session_id, candidate_id, _ = self.search_candidate(application, category="tv")
+        task, _ = manager.create_import(
+            "owner-a", "episode-subtitle-warning", self.import_payload(session_id, candidate_id, category="tv", target=target_for("tv")),
+        )
+        job_id = "original-ingest"
+        transport = mock.Mock()
+        client = MediaStationClient("http://msg.invalid/api", "test", "test", transport=transport)
+        client.access_token = "test-token"
+        sync = service.sync_completed_task
+        responses = iter([
+            ("GET", "running", "pending", None),
+            ("GET", "failed", "failed", "S01E02 subtitle download failed"),
+            ("POST", "pending", "pending", None),
+            ("GET", "failed", "failed", "S01E02 subtitle still unavailable"),
+            ("POST", "running", "pending", None),
+            ("GET", "success", "success", None),
+        ])
+        retry_keys = []
+
+        def items(media_id, second_status):
+            return [
+                {"media_id": media_id, "status": "success", "cached": 1},
+                {"media_id": "episode-02", "status": second_status},
+                {"media_id": "episode-03", "status": "success", "cached": 0},
+            ]
+
+        def sync_with_batch(*args, **kwargs):
+            synced = sync(*args, **kwargs)
+            synced.update(
+                msg_ingest_job_id=job_id,
+                msg_cloud_subtitle_status="running",
+                msg_cloud_subtitle_items=items(synced["msg_media_id"], "pending"),
+            )
+            return synced
+
+        def request(method, url, **kwargs):
+            expected_method, status, second_status, error = next(responses)
+            self.assertEqual(method, expected_method)
+            base = "http://msg.invalid/api/pipeline/ingest/" + job_id
+            if method == "POST":
+                self.assertEqual(url, base + "/subtitles/retry")
+                retry_keys.append(kwargs["data"]["retry_key"])
+            else:
+                self.assertEqual(url, base)
+            return {"code": 0, "data": {"id": job_id, "status": "completed", "result": {
+                "cloud_subtitle_status": status,
+                "cloud_subtitle_error": error,
+                "cloud_subtitle_items": items(service.sync_results[-1]["msg_media_id"], second_status),
+                "cloud_subtitle_retry_key": retry_keys[-1] if retry_keys else None,
+            }}}
+
+        transport.request.side_effect = request
+        with mock.patch.object(service, "sync_completed_task", side_effect=sync_with_batch), \
+                mock.patch.object(service, "_build_msg_client", return_value=client, create=True), \
+                mock.patch.object(service, "msg_ingest_cloud_subtitle_batch", create=True,
+                                  side_effect=lambda *args: PipelineBotService.msg_ingest_cloud_subtitle_batch(service, *args)):
+            manager.start()
+            try:
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    initial = manager.get_import("owner-a", task["id"])
+                    if initial["status"] == "completed_with_warning":
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(initial["status"], "completed_with_warning")
+                self.assertIn("S01E02 subtitle download failed", initial["error"])
+                self.assertEqual(initial["result"]["warning_stage"], "cloud_subtitles")
+                other_warning = "other post-ingest warning"
+                initial["result"]["warnings"].append(other_warning)
+                store.update_completed_result(task["id"], initial["result"])
+
+                retried = manager.retry_import("owner-a", task["id"])
+                self.assertEqual(retried["stage"], "cloud_subtitles")
+                failed = self.wait_final(manager, "owner-a", task["id"])
+                self.assertEqual(failed["status"], "completed_with_warning")
+                self.assertEqual(failed["result"]["warnings"], [
+                    other_warning, "msg_cloud_subtitle failed: S01E02 subtitle still unavailable",
+                ])
+
+                manager.retry_import("owner-a", task["id"])
+                recovered = self.wait_final(manager, "owner-a", task["id"])
+            finally:
+                manager.stop()
+
+        self.assertEqual(recovered["status"], "completed_with_warning")
+        self.assertEqual(recovered["error"], other_warning)
+        self.assertEqual(recovered["result"]["warnings"], [other_warning])
+        self.assertEqual(recovered["msg_media_id"], initial["msg_media_id"])
+        self.assertEqual(recovered["info_hash"], initial["info_hash"])
+        self.assertEqual(recovered["result"]["task"]["msg_ingest_job_id"], job_id)
+        self.assertEqual(recovered["result"]["task"]["msg_cloud_subtitle_status"], "success")
+        self.assertEqual(recovered["result"]["task"]["msg_cloud_subtitle_items"], items(initial["msg_media_id"], "success"))
+        self.assertEqual(len(service.submit_uris), 1)
+        self.assertEqual(len(service.sync_input_tasks), 2)
+        self.assertEqual(len(set(retry_keys)), 2)
+        self.assertEqual(transport.request.call_count, 6)
+
     def test_upgrade_rejects_duplicate_that_belongs_to_another_media(self):
         duplicate = {
             "level": "weak",
@@ -2639,6 +2738,59 @@ class ImportResultSemanticsTest(InternalApiTestCase):
 
 
 class SubscriptionFollowImportTest(InternalApiTestCase):
+    def test_subscription_cloud_subtitle_warning_retries_after_verified_ingest(self):
+        service, _store, manager, application = self.build_components()
+        service.subscription_entries = [
+            {"fid": "video-115", "fn": "Show.S01E115.mkv", "kind": "video", "episode": 115},
+        ]
+        sync = service.sync_completed_task
+        media_id = "episode-115"
+
+        def sync_with_batch(*args, **kwargs):
+            synced = sync(*args, **kwargs)
+            synced.update(
+                msg_ingest_job_id="subscription-ingest",
+                msg_cloud_subtitle_status="pending",
+                msg_cloud_subtitle_items=[{"media_id": media_id, "status": "pending"}],
+            )
+            return synced
+
+        def read_batch(job_id, retry_key=""):
+            self.assertEqual(job_id, "subscription-ingest")
+            status = "success" if retry_key else "failed"
+            return {
+                "msg_cloud_subtitle_status": status,
+                "msg_cloud_subtitle_error": None if retry_key else "S01E115 subtitle download failed",
+                "msg_cloud_subtitle_items": [{"media_id": media_id, "status": status}],
+            }, retry_key
+
+        service.sync_completed_task = sync_with_batch
+        service.msg_ingest_cloud_subtitle_batch = mock.Mock(side_effect=read_batch)
+        task, _ = manager.create_import("owner-a", "subscription-subtitle-warning", self.payload(application, service))
+        manager.start()
+        try:
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                imported = manager.get_import("owner-a", task["id"])
+                if imported["status"] == "completed_with_warning":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(imported["status"], "completed_with_warning")
+            self.assertEqual(imported["result"]["warnings"], ["msg_cloud_subtitle failed: S01E115 subtitle download failed"])
+            self.assertEqual(imported["result"]["subscription_follow"]["outcome"], "imported")
+            retried = manager.retry_import("owner-a", task["id"])
+            self.assertEqual(retried["stage"], "cloud_subtitles")
+            recovered = self.wait_final(manager, "owner-a", task["id"])
+        finally:
+            manager.stop()
+
+        self.assertEqual(recovered["status"], "completed")
+        self.assertEqual(recovered["result"]["subscription_follow"], imported["result"]["subscription_follow"])
+        self.assertEqual(len(service.submit_uris), 1)
+        self.assertEqual(len(service.sync_input_tasks), 1)
+        self.assertEqual(len(service.subscription_cleanup_calls), 1)
+        self.assertEqual(service.msg_ingest_cloud_subtitle_batch.call_count, 2)
+
     def test_subscription_sync_serializes_same_root_but_allows_different_roots(self):
         for same_root in (True, False):
             with self.subTest(same_root=same_root):

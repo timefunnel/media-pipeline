@@ -52,6 +52,7 @@ VALID_SUBTITLE_ASR_STATUSES = {"queued", "running", *FINAL_SUBTITLE_ASR_STATUSES
 VALID_SEARCH_SOURCES = {"default", "pansou", "bt4g"}
 VALID_CATEGORIES = {"movie", "tv", "anime", "adult", "other"}
 CLOUD_SUBTITLE_RETRY_STAGE = "cloud_subtitles"
+CLOUD_SUBTITLE_BATCH_WAIT_SECONDS = 10 * 60
 SYNC_STAGES = {
     "staging",
     "received_unclaimed",
@@ -787,6 +788,8 @@ class InternalApiStore:
                 }
             elif resume_stage == CLOUD_SUBTITLE_RETRY_STAGE:
                 result["retry_from_stage"] = resume_stage
+                if (result.get("task") or {}).get("msg_cloud_subtitle_items"):
+                    result["cloud_subtitle_retry_key"] = uuid.uuid4().hex
             elif preserve_sync:
                 result = dict(result or {})
                 task = dict(result.get("task") or {})
@@ -1402,19 +1405,28 @@ class ImportTaskManager:
                 current_result["task"] = current_task
                 self.store.update_completed_result(task_id, current_result)
 
-            enhanced = self.service.sync_completed_task(
-                request["category"],
-                str(request.get("upgrade_target_title") or request["title"]).strip(),
-                offline_task,
-                progress_callback=save_progress,
-                target=request.get("target"),
-                preferred_scrape_queries=request.get("upgrade_target_scrape_queries"),
-                upgrade_media_id=request.get("upgrade_media_id"),
-            )
+            subtitle_only = offline_task.get("post_enhancement_stage") == CLOUD_SUBTITLE_RETRY_STAGE
+            if subtitle_only:
+                enhanced = offline_task
+            else:
+                enhanced = self.service.sync_completed_task(
+                    request["category"],
+                    str(request.get("upgrade_target_title") or request["title"]).strip(),
+                    offline_task,
+                    progress_callback=save_progress,
+                    target=request.get("target"),
+                    preferred_scrape_queries=request.get("upgrade_target_scrape_queries"),
+                    upgrade_media_id=request.get("upgrade_media_id"),
+                )
             if not isinstance(enhanced, dict):
                 raise RuntimeError("post-ingest enhancement returned invalid task")
-            if enhanced.get("msg_sync_status") != "success":
+            if not subtitle_only and enhanced.get("msg_sync_status") != "success":
                 raise RuntimeError(str(enhanced.get("msg_error") or "post-ingest enhancement failed"))
+            if cloud_subtitle_batch_pending(enhanced):
+                enhanced.update(post_enhancement_status="running", post_enhancement_stage=CLOUD_SUBTITLE_RETRY_STAGE)
+                result["task"] = enhanced
+                self.store.update_completed_result(task_id, result)
+                self._settle_cloud_subtitle_batch(enhanced)
             enhanced["post_enhancement_status"] = "success"
             enhanced["post_enhancement_stage"] = "completed"
             enhanced["post_enhancement_error"] = None
@@ -1433,7 +1445,14 @@ class ImportTaskManager:
             enhanced.pop("post_enhancement_execution", None)
             enhanced.pop("defer_enhancements", None)
             result["task"] = enhanced
+            if enhanced.get("msg_cloud_subtitle_items"):
+                if update_cloud_subtitle_warning(result, enhanced):
+                    result["warning_stage"] = warning_retry_stage(result)
+                else:
+                    result.pop("warning_stage", None)
             self.store.finish_post_enhancement_success(task_id, result)
+        except WorkerStopping:
+            return
         except Exception as exc:
             try:
                 current = self.store.get_import(task["owner_id"], task_id)
@@ -1966,6 +1985,12 @@ class ImportTaskManager:
                     offline_task.pop("post_enhancement_execution", None)
                     offline_task.pop("defer_enhancements", None)
                     result["task"] = offline_task
+                if (
+                    offline_task.get("msg_sync_status") == "success"
+                    and cloud_subtitle_batch_pending(offline_task)
+                    and not post_enhancement_needs_run(offline_task)
+                ):
+                    offline_task.update(post_enhancement_status="pending", post_enhancement_stage=CLOUD_SUBTITLE_RETRY_STAGE)
                 post_enhancement_pending = (
                     str(offline_task.get("post_enhancement_status") or "").strip().lower() == "pending"
                 )
@@ -2031,28 +2056,56 @@ class ImportTaskManager:
         media_id = task.get("msg_media_id")
         self.store.save_running(task["id"], CLOUD_SUBTITLE_RETRY_STAGE, result=result)
 
-        label = "msg_cloud_subtitle failed"
-        warnings = [warning for warning in result.get("warnings") or [] if str(warning).split(": ", 1)[0] != label]
         try:
             if not media_id or media_id != imported.get("msg_media_id"):
                 raise RuntimeError("MediaStationGo media ID is missing or inconsistent for cloud subtitle retry")
-            self.service.ensure_msg_cloud_subtitles(media_id)
+            if imported.get("msg_cloud_subtitle_items"):
+                retry_key = result.get("cloud_subtitle_retry_key")
+                if not retry_key:
+                    raise RuntimeError("cloud subtitle batch retry key missing")
+                self._settle_cloud_subtitle_batch(imported, retry_key=retry_key)
+            else:
+                self.service.ensure_msg_cloud_subtitles(media_id)
+                imported.update(msg_cloud_subtitle_status="success", msg_cloud_subtitle_error=None)
+        except WorkerStopping:
+            raise
         except (RuntimeError, ValueError, OSError) as exc:
             imported.update(msg_cloud_subtitle_status="failed", msg_cloud_subtitle_error=str(exc))
-            warnings.append("%s: %s" % (label, exc))
-        else:
-            imported.update(msg_cloud_subtitle_status="success", msg_cloud_subtitle_error=None)
 
         result["task"] = imported
         result.pop("retry_from_stage", None)
         result.pop("warning_stage", None)
+        result.pop("cloud_subtitle_retry_key", None)
+        warnings = update_cloud_subtitle_warning(result, imported)
         if warnings:
-            result["warnings"] = warnings
             result["warning_stage"] = warning_retry_stage(result)
-        else:
-            result.pop("warnings", None)
         status = "completed_with_warning" if warnings else "completed"
         self.store.finish_import(task["id"], status, status, result=result, error="; ".join(warnings))
+
+    def _settle_cloud_subtitle_batch(self, imported, retry_key=""):
+        deadline = time.monotonic() + CLOUD_SUBTITLE_BATCH_WAIT_SECONDS
+        job_id = imported.get("msg_ingest_job_id")
+        dispatch = bool(retry_key)
+        try:
+            if not job_id:
+                raise RuntimeError("MediaStationGo ingest job ID missing for cloud subtitle batch")
+            while True:
+                self._raise_if_stopping()
+                fields, applied_key = self.service.msg_ingest_cloud_subtitle_batch(job_id, retry_key if dispatch else "")
+                status = fields.get("msg_cloud_subtitle_status")
+                dispatch = status == "failed" and bool(retry_key) and retry_key != applied_key
+                if status not in {"pending", "running", "failed", "success", "skipped"}:
+                    raise RuntimeError("MediaStationGo returned an invalid cloud subtitle batch status")
+                if not dispatch and status not in {"pending", "running"}:
+                    imported.update(fields)
+                    return
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("等待云盘字幕缓存超时，仍可重试查询结果")
+                self._wait_or_stop()
+        except WorkerStopping:
+            raise
+        except (RuntimeError, ValueError, OSError) as exc:
+            imported.update(msg_cloud_subtitle_status="failed", msg_cloud_subtitle_error=str(exc))
 
     def _retry_upgrade_cleanup(self, task, result, info_hash, target):
         request = task["request"]
@@ -2783,6 +2836,9 @@ class ImportTaskManager:
         result["subscription_follow"] = audit
         result["msg_media_id"] = media_id
         warnings = subscription_sync_warnings(synced, audit)
+        subtitle_batch_pending = cloud_subtitle_batch_pending(synced)
+        if subtitle_batch_pending:
+            synced.update(post_enhancement_status="pending", post_enhancement_stage=CLOUD_SUBTITLE_RETRY_STAGE)
         if warnings:
             attempts[-1]["warnings"] = list(warnings)
         if warnings:
@@ -2807,6 +2863,8 @@ class ImportTaskManager:
             info_hash=info_hash,
             msg_media_id=media_id,
         )
+        if subtitle_batch_pending:
+            self._schedule_post_enhancement(self.store.get_import(task["owner_id"], task["id"]))
 
     def _raise_if_cancel_requested(self, owner_id, import_id, category, info_hash):
         current = self.store.get_import(owner_id, import_id)
@@ -4501,6 +4559,11 @@ def subscription_sync_warnings(task, audit):
     for key, status in sorted(task.items()):
         if not key.endswith("_status") or key == "msg_sync_status" or status not in {"failed", "running", "needs_attention", "deferred", "pending"}:
             continue
+        if cloud_subtitle_batch_pending(task) and (
+            key == "msg_cloud_subtitle_status"
+            or (key == "post_enhancement_status" and task.get("post_enhancement_stage") == CLOUD_SUBTITLE_RETRY_STAGE)
+        ):
+            continue
         label = key[:-len("_status")]
         error = str(task.get(label + "_error") or "").strip()
         if sync_error and (error == sync_error or (not error and key in {"msg_scrape_status", "msg_scan_status", "msg_ingest_status"})):
@@ -4540,6 +4603,23 @@ def sync_warnings(task):
         warning = "MSG error: %s" % task["msg_error"]
         if warning not in warnings:
             warnings.append(warning)
+    return warnings
+
+
+def cloud_subtitle_batch_pending(task):
+    return bool(task.get("msg_cloud_subtitle_items") and task.get("msg_cloud_subtitle_status") in {"pending", "running"})
+
+
+def update_cloud_subtitle_warning(result, task):
+    label = "msg_cloud_subtitle failed"
+    warnings = [warning for warning in result.get("warnings") or [] if str(warning).split(": ", 1)[0] != label]
+    if task.get("msg_cloud_subtitle_status") == "failed":
+        error = task.get("msg_cloud_subtitle_error")
+        warnings.append("%s: %s" % (label, error) if error else label)
+    if warnings:
+        result["warnings"] = warnings
+    else:
+        result.pop("warnings", None)
     return warnings
 
 
@@ -4651,6 +4731,7 @@ def import_status_message(status, stage, error):
         "scanning": "MediaStationGo 正在扫描入库",
         "scraping": "MediaStationGo 正在刮削",
         "subtitles": "正在处理字幕",
+        CLOUD_SUBTITLE_RETRY_STAGE: "正在重试云盘字幕缓存",
     }.get(stage, "任务执行中")
 
 

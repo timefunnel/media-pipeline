@@ -3279,6 +3279,20 @@ class PipelineBotService:
     def ensure_msg_cloud_subtitles(self, media_id):
         self._build_msg_client().ensure_cloud_subtitles(media_id)
 
+    def msg_ingest_cloud_subtitle_batch(self, job_id, retry_key=""):
+        client = self._build_msg_client()
+        if retry_key:
+            job = client.pipeline_retry_ingest_subtitles(job_id, retry_key)
+        else:
+            job = client.pipeline_get_ingest(job_id)
+        if job.get("id") != job_id or job.get("status") != "completed":
+            raise RuntimeError("MediaStationGo returned an invalid cloud subtitle ingest job")
+        result = job.get("result") or {}
+        fields = msg_cloud_subtitle_fields(result)
+        if not fields.get("msg_cloud_subtitle_items"):
+            raise RuntimeError("MediaStationGo did not return per-media cloud subtitle results")
+        return fields, result.get("cloud_subtitle_retry_key")
+
     def subtitle_rematch_candidates_adult(self, media_id, limit=DEFAULT_SUBTITLE_REMATCH_LIMIT):
         if not self.config.msg_enabled:
             raise RuntimeError("MediaStationGo is disabled")
@@ -4461,10 +4475,7 @@ class PipelineBotService:
             updates["msg_ingest_applied_media_identities"] = [
                 dict(item) for item in applied_media_identities if isinstance(item, dict)
             ]
-        cloud_subtitle_status = str(result.get("cloud_subtitle_status") or "").strip()
-        if cloud_subtitle_status:
-            updates["msg_cloud_subtitle_status"] = cloud_subtitle_status
-            updates["msg_cloud_subtitle_error"] = str(result.get("cloud_subtitle_error") or "").strip() or None
+        updates.update(msg_cloud_subtitle_fields(result))
         scan_result = result.get("scan")
         if isinstance(scan_result, dict):
             updates.update(
@@ -7962,6 +7973,20 @@ def stage_is_complete(status):
     return TASK_STATE.stage_is_complete(status)
 
 
+def msg_cloud_subtitle_fields(result):
+    status = str(result.get("cloud_subtitle_status") or "").strip()
+    if not status:
+        return {}
+    fields = {
+        "msg_cloud_subtitle_status": status,
+        "msg_cloud_subtitle_error": str(result.get("cloud_subtitle_error") or "").strip() or None,
+    }
+    items = result.get("cloud_subtitle_items")
+    if items:
+        fields["msg_cloud_subtitle_items"] = items
+    return fields
+
+
 def prefixed_task_fields(task, prefix):
     return {key: value for key, value in (task or {}).items() if key.startswith(prefix)}
 
@@ -8074,6 +8099,7 @@ STALE_MSG_MEDIA_RESET_KEYS = (
     "msg_ingest_ignored_count",
     "msg_cloud_subtitle_status",
     "msg_cloud_subtitle_error",
+    "msg_cloud_subtitle_items",
     "msg_scan_status",
     "msg_scrape_status",
     "msg_scrape_mode",
